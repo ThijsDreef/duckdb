@@ -740,6 +740,49 @@ struct ArrowVariant {
 	}
 };
 
+LogicalType ArrowDuckDBVariantExtension::StorageType() {
+	return LogicalType::STRUCT(StructType::GetChildTypes(LogicalType::VARIANT()));
+}
+
+struct ArrowDuckDBVariant {
+	//! VARIANT as its internal struct; changing that layout needs a new type name
+	static unique_ptr<ArrowType> GetType(ClientContext &context, const ArrowSchema &schema,
+	                                     const ArrowSchemaMetadata &schema_metadata) {
+		vector<shared_ptr<ArrowType>> children;
+		child_list_t<LogicalType> child_types;
+		if (schema.format && string(schema.format) == "+s") {
+			for (idx_t i = 0; i < NumericCast<idx_t>(schema.n_children); i++) {
+				children.push_back(ArrowType::GetArrowLogicalType(context, *schema.children[i]));
+				child_types.emplace_back(schema.children[i]->name ? schema.children[i]->name : "",
+				                         children.back()->GetDuckType(true));
+			}
+		}
+		auto storage_type = ArrowDuckDBVariantExtension::StorageType();
+		if (LogicalType::STRUCT(std::move(child_types)) != storage_type) {
+			throw InvalidInputException("DuckDB.variant column must have the storage type %s", storage_type.ToString());
+		}
+		return make_uniq<ArrowType>(LogicalType::VARIANT(), make_uniq<ArrowStructInfo>(std::move(children)));
+	}
+
+	//! VARIANT and its storage struct share their physical layout
+	static void ReferenceChildren(const Vector &source, Vector &result, idx_t count) {
+		auto &source_entries = StructVector::GetEntries(source);
+		auto &result_entries = StructVector::GetEntries(result);
+		for (idx_t i = 0; i < source_entries.size(); i++) {
+			result_entries[i].Reference(source_entries[i]);
+		}
+		FlatVector::CopyValidity(result, source, count);
+	}
+
+	static void DuckToArrow(ClientContext &, const Vector &source, Vector &result, idx_t count) {
+		ReferenceChildren(source, result, count);
+	}
+
+	static void ArrowToDuck(ClientContext &, Vector &source, Vector &result, idx_t count) {
+		ReferenceChildren(source, result, count);
+	}
+};
+
 void ArrowTypeExtensionSet::Initialize(const DBConfig &config) {
 	// Types that are 1:1
 	config.RegisterArrowExtension({"arrow.uuid", "w:16", make_shared_ptr<ArrowTypeExtensionData>(LogicalType::UUID)});
@@ -774,5 +817,11 @@ void ArrowTypeExtensionSet::Initialize(const DBConfig &config) {
 	    {"arrow.parquet.variant", &ArrowVariant::PopulateSchema, &ArrowVariant::GetType,
 	     make_shared_ptr<ArrowTypeExtensionData>(LogicalType::VARIANT(), ArrowVariant::StorageType(),
 	                                             ArrowVariant::ArrowToDuck, ArrowVariant::DuckToArrow)});
+	// registered after arrow.parquet.variant, so lookups by type keep returning that one
+	config.RegisterArrowExtension(
+	    {ArrowDuckDBVariantExtension::VENDOR_NAME, ArrowDuckDBVariantExtension::TYPE_NAME, nullptr,
+	     ArrowDuckDBVariant::GetType,
+	     make_shared_ptr<ArrowTypeExtensionData>(LogicalType::VARIANT(), ArrowDuckDBVariantExtension::StorageType()),
+	     ArrowDuckDBVariant::ArrowToDuck, ArrowDuckDBVariant::DuckToArrow});
 }
 } // namespace duckdb

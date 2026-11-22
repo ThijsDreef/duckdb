@@ -112,6 +112,20 @@ private:
 	shared_ptr<ArrowTypeExtensionData> type_extension;
 };
 
+//! VARIANT as its internal struct, exported when arrow_lossless_conversion is set
+struct ArrowDuckDBVariantExtension {
+	static constexpr const char *VENDOR_NAME = "DuckDB";
+	static constexpr const char *TYPE_NAME = "variant";
+
+	//! A STRUCT with the children of VARIANT
+	static LogicalType StorageType();
+
+	static ArrowExtensionMetadata Metadata() {
+		return ArrowExtensionMetadata(ArrowExtensionMetadata::ARROW_EXTENSION_NON_CANONICAL, VENDOR_NAME, TYPE_NAME,
+		                              "");
+	}
+};
+
 struct HashArrowTypeExtension {
 	size_t operator()(ArrowExtensionMetadata const &arrow_extension_info) const noexcept {
 		return arrow_extension_info.GetHash();

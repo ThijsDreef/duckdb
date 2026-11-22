@@ -337,6 +337,11 @@ unique_ptr<ArrowAppendData> ArrowAppender::InitializeChild(const LogicalType &ty
 	const bool bitshift_boolean = type.id() == LogicalTypeId::BOOLEAN && !options.arrow_lossless_conversion;
 	if (bitshift_boolean) {
 		effective_extension = nullptr;
+	} else if (type.id() == LogicalTypeId::VARIANT && options.arrow_lossless_conversion && options.client_context) {
+		// lookups by type return arrow.parquet.variant, so pick DuckDB.variant by name
+		effective_extension = DBConfig::GetConfig(*options.client_context)
+		                          .GetArrowExtension(ArrowDuckDBVariantExtension::Metadata())
+		                          .GetTypeExtension();
 	} else if (!effective_extension && options.client_context) {
 		const auto &db_config = DBConfig::GetConfig(*options.client_context);
 		if (db_config.HasArrowExtension(type)) {

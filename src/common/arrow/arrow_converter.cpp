@@ -407,6 +407,18 @@ void SetArrowFormat(DuckDBArrowSchemaHolder &root_holder, ArrowSchema &child, co
 		child.dictionary->format = "u";
 		break;
 	}
+	case LogicalTypeId::VARIANT:
+		if (options.arrow_lossless_conversion) {
+			// DuckDB.variant: the internal VARIANT struct
+			SetArrowStructFormat(root_holder, child, ArrowDuckDBVariantExtension::StorageType(), options, context);
+			auto schema_metadata = ArrowSchemaMetadata::NonCanonicalType(ArrowDuckDBVariantExtension::TYPE_NAME,
+			                                                             ArrowDuckDBVariantExtension::VENDOR_NAME);
+			root_holder.metadata_info.emplace_back(schema_metadata.SerializeMetadata());
+			child.metadata = root_holder.metadata_info.back().get();
+			break;
+		}
+		// arrow.parquet.variant
+		DUCKDB_EXPLICIT_FALLTHROUGH;
 	default: {
 		// It is possible we can export this type as a registered extension
 		auto success = SetArrowExtension(root_holder, child, type, context);

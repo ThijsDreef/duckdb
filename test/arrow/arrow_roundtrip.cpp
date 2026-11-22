@@ -711,11 +711,14 @@ TEST_CASE("Test Arrow VARIANT roundtrip", "[arrow]") {
 namespace {
 
 enum class VariantMutation : uint8_t {
-	NONE,             // control
-	SWAP_FIELD_ORDER, // struct<value, metadata> — spec-valid, must be resolved by name
-	SHREDDED_FIELD,   // value renamed typed_value — a (fully) shredded variant, unsupported
-	UNKNOWN_FIELD,    // value renamed to a foreign name — invalid
-	UNION_FORMAT      // parent format +us:0,1 — not a struct
+	NONE,               // control
+	SWAP_FIELD_ORDER,   // struct<value, metadata> — spec-valid, must be resolved by name
+	SHREDDED_FIELD,     // value renamed typed_value — a (fully) shredded variant, unsupported
+	UNKNOWN_FIELD,      // value renamed to a foreign name — invalid
+	UNION_FORMAT,       // parent format +us:0,1 — not a struct
+	TAG_DUCKDB_VARIANT, // a column tagged as DuckDB.variant
+	CONSTANT_VECTOR,    // the column is a CONSTANT vector holding its first row
+	SLICED_VECTOR       // the column is sliced by a selection vector
 };
 
 struct MutatedVariantData {
@@ -741,7 +744,16 @@ void ApplyVariantSchemaMutation(ArrowSchema &column, VariantMutation mutation) {
 	case VariantMutation::UNION_FORMAT:
 		column.format = "+us:0,1";
 		break;
+	case VariantMutation::TAG_DUCKDB_VARIANT: {
+		static const auto metadata = ArrowSchemaMetadata::NonCanonicalType(ArrowDuckDBVariantExtension::TYPE_NAME,
+		                                                                   ArrowDuckDBVariantExtension::VENDOR_NAME)
+		                                 .SerializeMetadata();
+		column.metadata = metadata.get();
+		break;
+	}
 	case VariantMutation::NONE:
+	case VariantMutation::CONSTANT_VECTOR:
+	case VariantMutation::SLICED_VECTOR:
 		break;
 	}
 }
@@ -758,6 +770,15 @@ int MutatedVariantGetNext(ArrowArrayStream *stream, ArrowArray *out) {
 	auto chunk = data.result->Fetch();
 	if (!chunk || chunk->size() == 0) {
 		return 0;
+	}
+	if (data.mutation == VariantMutation::CONSTANT_VECTOR) {
+		chunk->data[0].Reference(chunk->GetValue(0, 0), count_t(chunk->size()));
+	} else if (data.mutation == VariantMutation::SLICED_VECTOR) {
+		SelectionVector sel(chunk->size());
+		for (idx_t i = 0; i < chunk->size(); i++) {
+			sel.set_index(i, i);
+		}
+		chunk->data[0].Slice(sel, chunk->size());
 	}
 	auto extension_types = ArrowTypeExtensionData::GetExtensionTypes(*data.context, data.types);
 	ArrowConverter::ToArrowArray(*chunk, out, data.options, extension_types);
@@ -1208,5 +1229,114 @@ TEST_CASE("Test Arrow VARIANT export layouts and schema flags", "[arrow]") {
 		}
 		REQUIRE(total_rows == 4);
 		REQUIRE(total_nulls == 2);
+	}
+}
+
+TEST_CASE("Test Arrow VARIANT lossless roundtrip as DuckDB.variant", "[arrow]") {
+	vector<string> queries = {
+	    // INTERVAL cannot be held by arrow.parquet.variant
+	    "SELECT INTERVAL '1 day 2 hours'::VARIANT AS v",
+	    // spans several chunks
+	    "SELECT {'a': i, 'b': INTERVAL (i) DAY, 'c': [i, NULL]}::VARIANT AS v FROM range(3000) t(i)",
+	    // nested VARIANT
+	    "SELECT {'k': INTERVAL (i) DAY::VARIANT} AS v FROM range(10) t(i)",
+	    "SELECT [INTERVAL (x) DAY::VARIANT FOR x IN range(5000)] AS v",
+	    // top-level NULLs
+	    "SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE INTERVAL (i) MINUTE::VARIANT END AS v FROM range(100) t(i)",
+	};
+	for (auto &query : queries) {
+		INFO("query: " << query);
+		TestArrowRoundtrip(query, false, true);
+	}
+
+	// a VARIANT column that is shredded in storage
+	auto path = TestCreatePath("arrow_variant_shredded.db");
+	DuckDB db(path);
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("SET variant_minimum_shredding_size = 0"));
+	REQUIRE_NO_FAIL(
+	    con.Query("CREATE TABLE t AS SELECT {'a': i, 'b': INTERVAL (i) DAY}::VARIANT AS v FROM range(3000) t(i)"));
+	REQUIRE_NO_FAIL(con.Query("CHECKPOINT"));
+	REQUIRE_NO_FAIL(con.Query("SET arrow_lossless_conversion = true"));
+	REQUIRE(ArrowTestHelper::RunArrowComparison(con, "SELECT v FROM t"));
+
+	// a CONSTANT VARIANT vector over several rows
+	for (auto &query :
+	     {"SELECT INTERVAL '1 day'::VARIANT AS v FROM range(5)", "SELECT NULL::VARIANT AS v FROM range(5)",
+	      "SELECT {'a': [1, 2], 'b': INTERVAL '2 days'}::VARIANT AS v FROM range(3000)"}) {
+		INFO("query: " << query);
+		ArrowArrayStream stream;
+		MakeMutatedVariantStream(con, query, VariantMutation::CONSTANT_VECTOR, stream);
+		REQUIRE(ArrowTestHelper::RunArrowComparison(con, query, stream));
+	}
+	// a sliced VARIANT vector
+	{
+		auto query = "SELECT CASE WHEN i % 3 = 0 THEN NULL ELSE {'a': i, 'b': INTERVAL (i) DAY}::VARIANT END AS v "
+		             "FROM range(3000) t(i)";
+		ArrowArrayStream stream;
+		MakeMutatedVariantStream(con, query, VariantMutation::SLICED_VECTOR, stream);
+		REQUIRE(ArrowTestHelper::RunArrowComparison(con, query, stream));
+	}
+}
+
+TEST_CASE("Test Arrow DuckDB.variant import", "[arrow]") {
+	DuckDB db;
+	Connection con(db);
+	{ // {'a': 1}: an OBJECT (type 29) at byte 0 with one child, the INT32 (type 5) 1 at byte 2
+		ArrowArrayStream stream;
+		MakeMutatedVariantStream(con,
+		                         "SELECT {'keys': ['a'], "
+		                         "'children': [(0, 1)]::STRUCT(keys_index UINTEGER, values_index UINTEGER)[], "
+		                         "'values': [(29, 0), (5, 2)]::STRUCT(type_id UTINYINT, byte_offset UINTEGER)[], "
+		                         "'data': '\\x01\\x00\\x01\\x00\\x00\\x00'::BLOB} AS v",
+		                         VariantMutation::TAG_DUCKDB_VARIANT, stream);
+		REQUIRE(ArrowTestHelper::RunArrowComparison(con, "SELECT {'a': 1}::VARIANT AS v", stream));
+	}
+	// the storage children may use any Arrow layout of their types
+	for (auto &setting : {"SET arrow_large_buffer_size = true", "SET arrow_output_version = '1.5'"}) {
+		INFO("setting: " << setting);
+		DuckDB layout_db;
+		Connection layout_con(layout_db);
+		REQUIRE_NO_FAIL(layout_con.Query("SET arrow_lossless_conversion = true"));
+		REQUIRE_NO_FAIL(layout_con.Query(setting));
+		REQUIRE(ArrowTestHelper::RunArrowComparison(
+		    layout_con, "SELECT {'a': i, 'b': [i, NULL], 'c': 'str' || i}::VARIANT AS v FROM range(100) t(i)"));
+	}
+	// a storage type other than the VARIANT struct is refused at bind
+	for (auto &query : {"SELECT '\\x01'::BLOB AS v", "SELECT {'keys': ['a'], 'data': '\\x01'::BLOB} AS v"}) {
+		INFO("query: " << query);
+		ArrowArrayStream stream;
+		MakeMutatedVariantStream(con, query, VariantMutation::TAG_DUCKDB_VARIANT, stream);
+		ExpectVariantScanError(con, stream, "DuckDB.variant column must have the storage type");
+	}
+}
+
+TEST_CASE("Test Arrow VARIANT extension follows the export properties", "[arrow]") {
+	DuckDB db;
+	Connection con(db);
+	// properties pinned at export time, against the session setting: the schema and the data must agree
+	for (bool lossless : {true, false}) {
+		INFO("lossless: " << lossless);
+		REQUIRE(!con.Query(string("SET arrow_lossless_conversion = ") + (lossless ? "false" : "true"))->HasError());
+		auto properties = con.context->GetClientProperties();
+		properties.arrow_lossless_conversion = lossless;
+		auto result = con.Query("SELECT 42::VARIANT AS v");
+		REQUIRE_NO_FAIL(*result);
+		auto types = result->GetTypes();
+
+		ArrowSchema schema;
+		ArrowConverter::ToArrowSchema(&schema, types, {"v"}, properties);
+		auto &column = *schema.children[0];
+		auto extension_name = ArrowSchemaMetadata(column.metadata).GetExtensionInfo("").GetExtensionName();
+		REQUIRE(extension_name == (lossless ? "arrow.opaque" : "arrow.parquet.variant"));
+		const auto child_count = column.n_children;
+
+		// the extension map follows the session setting, the appender must follow the properties
+		auto extension_types = ArrowTypeExtensionData::GetExtensionTypes(*con.context, types);
+		ArrowArray array;
+		ArrowConverter::ToArrowArray(*result->Fetch(), &array, properties, extension_types);
+		REQUIRE(array.children[0]->n_children == child_count);
+		array.release(&array);
+		schema.release(&schema);
 	}
 }
