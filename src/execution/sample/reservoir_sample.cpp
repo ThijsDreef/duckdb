@@ -562,6 +562,11 @@ T ReservoirSample::GetReservoirChunkCapacity() const {
 	                      (FIXED_SAMPLE_SIZE_MULTIPLIER * MinValue<idx_t>(sample_count, FIXED_SAMPLE_SIZE)));
 }
 
+bool ReservoirSample::ReachedVacuumThreshold() const {
+	return static_cast<int64_t>(NumSamplesCollected()) >=
+	       GetReservoirChunkCapacity<int64_t>() - (static_cast<int64_t>(FIXED_SAMPLE_SIZE) * 3);
+}
+
 idx_t ReservoirSample::FillReservoir(DataChunk &chunk) {
 	idx_t ingested_count = 0;
 	if (!reservoir_chunk) {
@@ -752,6 +757,12 @@ void ReservoirSample::AddToReservoir(DataChunk &chunk) {
 	// at this point we should have collected at least sample count samples
 	D_ASSERT(GetActiveSampleCount() >= sample_count);
 
+	// Vacuum() allocates a new sample chunk, so the one at the end of a previous call can have run out of memory.
+	// Other threads can still add rows before the query is cancelled: vacuum first, or they overflow the sample chunk.
+	if (NumSamplesCollected() > sample_count && ReachedVacuumThreshold()) {
+		Vacuum();
+	}
+
 	auto chunk_sel = GetReplacementIndexes(reservoir_chunk->chunk.size(), chunk.size());
 
 	if (chunk_sel.size == 0) {
@@ -776,8 +787,7 @@ void ReservoirSample::AddToReservoir(DataChunk &chunk) {
 	if (GetSamplingState() == SamplingState::RANDOM && GetTuplesSeen() >= FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) {
 		ConvertToReservoirSample();
 	}
-	if (static_cast<int64_t>(reservoir_chunk->chunk.size()) >=
-	    GetReservoirChunkCapacity<int64_t>() - (static_cast<int64_t>(FIXED_SAMPLE_SIZE) * 3)) {
+	if (ReachedVacuumThreshold()) {
 		Vacuum();
 	}
 }

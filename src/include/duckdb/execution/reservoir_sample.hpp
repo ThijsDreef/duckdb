@@ -283,6 +283,8 @@ public:
 	//! Vacuum the Reservoir Sample so it throws away tuples that are not in the
 	//! reservoir weights or in the selection vector
 	void Vacuum();
+	//! Whether the sample chunk is so full that it has to be vacuumed before more rows are appended
+	bool ReachedVacuumThreshold() const;
 
 	//! Transform To sample based on reservoir sampling paper
 	void ConvertToReservoirSample();
